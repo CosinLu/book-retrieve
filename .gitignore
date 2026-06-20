@@ -58,15 +58,8 @@ android/key.properties
 flutter-sdk/
 android-sdk/
 
-# Local Docker / Gradle caches (machine-specific, not source).
-.docker-cache/
+# Local Gradle cache (machine-specific, not source).
 .gradle-cache/
-
-# Deprecated local build helpers from earlier Docker experiments.
-.dockerignore
-Dockerfile
-docker-compose.yml
-build.sh
 
 # AI / agent workspace files
 .claude/
