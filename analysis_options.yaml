@@ -1,0 +1,13 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - flutter-sdk/**
+    - android-sdk/**
+    - build/**
+    - .dart_tool/**
+
+linter:
+  rules:
+    avoid_print: false
+    constant_identifier_names: false
