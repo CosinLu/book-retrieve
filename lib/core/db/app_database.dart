@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
@@ -10,6 +11,7 @@ import 'package:sqflite/sqflite.dart';
 /// 所有迁移必须幂等：多次执行不会报错。
 class AppDatabase {
   static Database? _db;
+  static Completer<Database>? _initCompleter;
   static final AppDatabase _instance = AppDatabase._internal();
   factory AppDatabase() => _instance;
   AppDatabase._internal();
@@ -25,9 +27,25 @@ class AppDatabase {
   /// schema 迁移/应用过程中的错误（仅用于诊断）
   String? get schemaError => _schemaError;
 
+  /// 数据库打开是异步的，多个服务/页面在启动时可能同时访问。
+  /// 使用 Completer 保证同一时刻只有一个打开流程，避免并发打开同一文件导致死锁或重复初始化。
   Future<Database> get database async {
-    _db ??= await _initDB();
-    return _db!;
+    if (_db != null) return _db!;
+    final completer = _initCompleter;
+    if (completer != null) return completer.future;
+
+    final newCompleter = Completer<Database>();
+    _initCompleter = newCompleter;
+    try {
+      _db = await _initDB();
+      newCompleter.complete(_db);
+      return _db!;
+    } catch (e, stack) {
+      newCompleter.completeError(e, stack);
+      rethrow;
+    } finally {
+      _initCompleter = null;
+    }
   }
 
   Future<Database> _initDB() async {
@@ -38,7 +56,7 @@ class AppDatabase {
       // 每次新增字段/表时必须递增版本，触发 onUpgrade 执行迁移。
       // 即使版本号没有变化，onOpen 中也会再次幂等执行 _applySchema，
       // 用于修复老库缺少字段但 version 已是 3 的情况。
-      version: 3,
+      version: 4,
       onCreate: (db, version) => _applySchema(db),
       onUpgrade: (db, oldVersion, newVersion) => _applySchema(db),
       onOpen: (db) async {
@@ -61,6 +79,12 @@ CREATE TABLE IF NOT EXISTS books (
   author TEXT,
   file_type TEXT NOT NULL,
   source_path TEXT,
+  source_file_name TEXT,
+  source_file_size INTEGER NOT NULL DEFAULT 0,
+  source_file_mtime INTEGER NOT NULL DEFAULT 0,
+  source_file_hash TEXT,
+  parser_version TEXT,
+  updated_at INTEGER,
   imported_at INTEGER NOT NULL,
   chapter_count INTEGER NOT NULL DEFAULT 0,
   paragraph_count INTEGER NOT NULL DEFAULT 0,
@@ -142,6 +166,16 @@ CREATE TABLE IF NOT EXISTS app_metadata (
       await _ensureColumn(db, 'books', 'indexed_paragraph_count', 'INTEGER NOT NULL DEFAULT 0');
       await _ensureColumn(db, 'books', 'import_error', 'TEXT');
       await _ensureColumn(db, 'books', 'normalizer_version', 'TEXT');
+      await _ensureColumn(db, 'books', 'source_file_name', 'TEXT');
+      await _ensureColumn(db, 'books', 'source_file_size', 'INTEGER NOT NULL DEFAULT 0');
+      await _ensureColumn(db, 'books', 'source_file_mtime', 'INTEGER NOT NULL DEFAULT 0');
+      await _ensureColumn(db, 'books', 'source_file_hash', 'TEXT');
+      await _ensureColumn(db, 'books', 'parser_version', 'TEXT');
+      await _ensureColumn(db, 'books', 'updated_at', 'INTEGER');
+
+      // 7. 依赖新字段的索引必须在字段补齐后创建
+      await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_books_hash ON books(source_file_hash);');
     } catch (e) {
       _schemaError = 'AppDatabase _applySchema error: $e';
       debugPrint(_schemaError);
@@ -220,6 +254,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS paragraph_fts USING fts4(
   /// 重置数据库单例（仅用于测试）
   void reset() {
     _db = null;
+    _initCompleter = null;
     _ftsHealthy = false;
     _ftsError = null;
     _schemaError = null;

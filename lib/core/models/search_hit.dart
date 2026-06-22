@@ -9,6 +9,8 @@ class SearchHit {
   final String snippet;
   /// 命中词在 snippet 中的高亮范围（起始索引，结束索引）
   final List<HighlightRange> highlightRanges;
+  /// 命中词在原段落 text 中的高亮范围（起始索引，结束索引）
+  final List<HighlightRange> paragraphHighlightRanges;
   final double score;
 
   SearchHit({
@@ -21,6 +23,7 @@ class SearchHit {
     required this.paragraphOrder,
     required this.snippet,
     required this.highlightRanges,
+    required this.paragraphHighlightRanges,
     required this.score,
   });
 }

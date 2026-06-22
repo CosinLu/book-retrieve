@@ -22,18 +22,11 @@ android {
         versionName = flutter.versionName
     }
 
-    signingConfigs {
-        create("release") {
-            storeFile = file("test-release.keystore")
-            storePassword = "testpass"
-            keyAlias = "testrelease"
-            keyPassword = "testpass"
-        }
-    }
-
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // 测试包直接使用 debug 签名；正式 release 签名后续在 CI/本地安全注入，
+            // 不在代码仓库中硬编码密码。
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 }

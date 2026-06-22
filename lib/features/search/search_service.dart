@@ -48,15 +48,13 @@ class SearchService {
     for (final row in rows) {
       final text = row['paragraph_text'] as String? ?? '';
 
-      // 计算高亮：必须高亮完整查询词
-      var highlightRanges = _computeHighlightForExactPhrase(
+      // 计算原段落中所有完整短语命中的高亮范围
+      var paragraphHighlightRanges = _computeAllHighlightsForExactPhrase(
         text: text,
         query: query,
         normalizedQuery: normalizedQuery,
       );
-
-      // 高亮失败时：记录诊断日志，并使用兜底高亮避免真实命中被过滤
-      if (highlightRanges.isEmpty) {
+      if (paragraphHighlightRanges.isEmpty) {
         filteredByHighlight++;
         _logHighlightFailure(
           text: text,
@@ -66,7 +64,7 @@ class SearchService {
         );
         final fallback = _fallbackHighlight(text, query, normalizedQuery);
         if (fallback != null) {
-          highlightRanges = [fallback];
+          paragraphHighlightRanges = [fallback];
         } else {
           continue;
         }
@@ -74,13 +72,13 @@ class SearchService {
 
       final snippetResult = _extractSnippet(
         text: text,
-        highlightRanges: highlightRanges,
+        highlightRanges: paragraphHighlightRanges,
       );
       final snippet = snippetResult.snippet;
       final snippetRanges = _remapRangesToSnippet(
         snippet: snippet,
         originalStart: snippetResult.originalStart,
-        ranges: highlightRanges,
+        ranges: paragraphHighlightRanges,
       );
 
       hits.add(SearchHit(
@@ -93,6 +91,7 @@ class SearchService {
         paragraphOrder: row['paragraph_order'] as int? ?? 0,
         snippet: snippet,
         highlightRanges: snippetRanges,
+        paragraphHighlightRanges: paragraphHighlightRanges,
         score: 1.0,
       ));
     }
@@ -116,13 +115,22 @@ class SearchService {
     return hits;
   }
 
-  /// 判断指定范围内是否存在正在维护（未 ready 或 normalizer_version 过期）的书籍。
+  /// 判断指定范围内是否存在正在维护的书籍。
   ///
-  /// 当搜索结果为空但目标书籍正在维护时，UI 应提示“部分书籍索引更新中”，
+  /// 维护中包括：未 ready、normalizer_version 过期/缺失、
+  /// 或 ready 但 indexed_paragraph_count < paragraph_count。
+  /// 当搜索结果为空但目标书籍正在维护时，UI 应提示“索引更新中，可稍后自动刷新”，
   /// 而不是显示“无结果”。
   Future<bool> hasUnderMaintenanceBooks({List<String>? bookIds}) async {
     final db = await _db.database;
     const currentVersion = TextNormalizer.version;
+
+    const maintenanceCondition = """
+      import_status != 'ready'
+      OR normalizer_version IS NULL
+      OR normalizer_version != ?
+      OR indexed_paragraph_count < paragraph_count
+    """;
 
     if (bookIds != null && bookIds.isNotEmpty) {
       final placeholders = List.filled(bookIds.length, '?').join(',');
@@ -130,9 +138,7 @@ class SearchService {
         SELECT COUNT(*) as cnt
         FROM books
         WHERE id IN ($placeholders)
-          AND (import_status != 'ready'
-               OR normalizer_version IS NULL
-               OR normalizer_version != ?)
+          AND ($maintenanceCondition)
       ''', [...bookIds, currentVersion]);
       return (rows.first['cnt'] as int? ?? 0) > 0;
     }
@@ -140,9 +146,7 @@ class SearchService {
     final rows = await db.rawQuery('''
       SELECT COUNT(*) as cnt
       FROM books
-      WHERE import_status != 'ready'
-         OR normalizer_version IS NULL
-         OR normalizer_version != ?
+      WHERE $maintenanceCondition
     ''', [currentVersion]);
     return (rows.first['cnt'] as int? ?? 0) > 0;
   }
@@ -203,47 +207,52 @@ class SearchService {
 
   // ─── 高亮：只高亮完整查询词 ───────────────────────────────
 
-  /// 计算完整短语的高亮范围。
-  /// 优先在原始文本中查找原始 query（保留用户简繁体），
-  /// 再查找规范化 query，再映射回原始文本。
+  /// 计算完整短语的所有高亮范围。
+  /// 返回原文中所有匹配位置，不重叠。
+  /// 优先在原始文本中查找原始 query，再查找规范化 query，再字符级映射。
   /// 如果都找不到，返回空列表（该结果会被过滤）。
-  List<HighlightRange> _computeHighlightForExactPhrase({
+  List<HighlightRange> _computeAllHighlightsForExactPhrase({
     required String text,
     required String query,
     required String normalizedQuery,
   }) {
+    final ranges = <HighlightRange>[];
     final lowerText = text.toLowerCase();
 
     // 1. 在原始文本中查找原始 query（保留用户输入的简繁体）
     final lowerOriginalQuery = query.toLowerCase();
-    int exactIdx = lowerText.indexOf(lowerOriginalQuery);
-    if (exactIdx != -1) {
-      return [HighlightRange(start: exactIdx, end: exactIdx + query.length)];
+    int start = 0;
+    while (true) {
+      final idx = lowerText.indexOf(lowerOriginalQuery, start);
+      if (idx == -1) break;
+      ranges.add(HighlightRange(start: idx, end: idx + query.length));
+      start = idx + query.length;
     }
+    if (ranges.isNotEmpty) return ranges;
 
     // 2. 在原始文本中查找规范化后的 query
     final lowerQuery = normalizedQuery.toLowerCase();
-    exactIdx = lowerText.indexOf(lowerQuery);
-    if (exactIdx != -1) {
-      return [HighlightRange(
-        start: exactIdx,
-        end: exactIdx + normalizedQuery.length,
-      )];
+    start = 0;
+    while (true) {
+      final idx = lowerText.indexOf(lowerQuery, start);
+      if (idx == -1) break;
+      ranges.add(HighlightRange(start: idx, end: idx + normalizedQuery.length));
+      start = idx + normalizedQuery.length;
     }
+    if (ranges.isNotEmpty) return ranges;
 
     // 3. 字符级匹配：处理简繁体、异体字、标点间隔等情况
-    final charMatchRange = _matchQueryCharsInOriginal(text, normalizedQuery);
-    if (charMatchRange != null) {
-      return [charMatchRange];
-    }
+    final charMatchRanges = _matchAllQueryCharsInOriginal(text, normalizedQuery);
+    if (charMatchRanges.isNotEmpty) return charMatchRanges;
 
     // 找不到可解释的高亮 → 不返回该结果
     return [];
   }
 
   /// 在原文中按顺序匹配规范化 query 的每个字符，允许原文有标点/空白。
-  /// 返回第一个完整匹配的原文范围；未找到返回 null。
-  HighlightRange? _matchQueryCharsInOriginal(String text, String normalizedQuery) {
+  /// 返回所有完整匹配的原文范围；未找到返回空列表。
+  List<HighlightRange> _matchAllQueryCharsInOriginal(String text, String normalizedQuery) {
+    final ranges = <HighlightRange>[];
     final queryRunes = normalizedQuery.runes.toList();
     final textRunes = text.runes.toList();
 
@@ -275,11 +284,11 @@ class SearchService {
       }
 
       if (qIdx == queryRunes.length && highlightStart >= 0) {
-        return HighlightRange(start: highlightStart, end: highlightEnd);
+        ranges.add(HighlightRange(start: highlightStart, end: highlightEnd));
       }
     }
 
-    return null;
+    return ranges;
   }
 
   // ─── Snippet 提取 ────────────────────────────────────────

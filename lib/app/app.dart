@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/app_maintenance_service.dart';
+import '../features/import/import_task_service.dart';
 import '../features/library/library_page.dart';
 import '../features/search/search_page.dart';
 import '../features/import/import_page.dart';
@@ -40,7 +41,15 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _initializeTaskService();
     _runMaintenance();
+  }
+
+  void _initializeTaskService() {
+    // 首帧渲染后再恢复未完成的导入任务，避免阻塞启动。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ImportTaskService().initialize();
+    });
   }
 
   Future<void> _runMaintenance() async {

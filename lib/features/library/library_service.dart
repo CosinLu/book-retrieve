@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import '../../core/db/app_database.dart';
 import '../../core/models/book.dart';
 import '../../core/index/index_builder.dart';
 import '../../core/index/text_normalizer.dart';
 import '../../core/storage/storage_service.dart';
+import '../import/import_service.dart';
 
 class LibraryService {
   final AppDatabase _db = AppDatabase();
@@ -29,11 +32,94 @@ class LibraryService {
     );
   }
 
+  /// 恢复未完成的导入（parsing / writing / indexing）。
+  ///
+  /// 每次只处理一本书，避免启动时批量恢复阻塞首屏。
+  /// [onProgress] 回调导入进度（阶段、已处理段数、总段数）。
+  /// 返回本次是否处理了一本书（0 或 1）。
+  Future<int> resumeIncompleteImports({
+    void Function(String bookId, String phase, int indexed, int total)? onProgress,
+  }) async {
+    final db = await _db.database;
+    final rows = await db.query(
+      'books',
+      columns: ['id'],
+      where:
+          "import_status IN (?, ?, ?)",
+      whereArgs: ['parsing', 'writing', 'indexing'],
+      orderBy: 'imported_at ASC',
+      limit: 1,
+    );
+
+    if (rows.isEmpty) return 0;
+
+    final bookId = rows.first['id'] as String;
+    await ImportService().resumeImport(
+      bookId,
+      onProgress: onProgress != null
+          ? (progress) => onProgress(
+                bookId,
+                progress.phase,
+                progress.indexedParagraphs,
+                progress.totalParagraphs,
+              )
+          : null,
+    );
+    return 1;
+  }
+
+  /// 修复状态为 ready 但索引未完整的书籍（轻量分批）。
+  ///
+  /// 某些边界情况下，books.indexed_paragraph_count 可能小于 paragraph_count，
+  /// 但 import_status 仍是 ready。此方法会将这类书标记为 indexing，并续建一批。
+  /// 只处理 normalizer_version 为当前版本的书籍；版本过期的书由
+  /// [checkAndRebuildOutdatedIndexes] 处理。
+  /// [onProgress] 每处理完一批回调一次 (bookId, 已处理段落数, 总段落数)。
+  /// 返回本次处理的书籍数量（0 或 1）。
+  Future<int> repairIncompleteReadyIndexes({
+    void Function(String bookId, int indexed, int total)? onProgress,
+  }) async {
+    final db = await _db.database;
+    const currentVersion = TextNormalizer.version;
+    final rows = await db.query(
+      'books',
+      columns: ['id'],
+      where:
+          "import_status = 'ready' AND normalizer_version = ? AND indexed_paragraph_count < paragraph_count",
+      whereArgs: [currentVersion],
+      orderBy: 'imported_at ASC',
+      limit: 1,
+    );
+
+    if (rows.isEmpty) return 0;
+
+    final bookId = rows.first['id'] as String;
+    await db.update(
+      'books',
+      {'import_status': 'indexing'},
+      where: 'id = ?',
+      whereArgs: [bookId],
+    );
+
+    await _index.resumeBookIndex(
+      bookId,
+      maxBatches: 1,
+      onProgress: onProgress != null
+          ? (indexed, total) => onProgress(bookId, indexed, total)
+          : null,
+    );
+    return 1;
+  }
+
   /// 检测并重建 normalized_text 版本过期的书籍（轻量分批）。
   ///
   /// 当 [TextNormalizer.version] 升级后，每次调用只处理一本版本过期的书，
   /// 且每批最多处理 [IndexBuilder.defaultBatchSize] 个段落，避免阻塞首屏。
-  /// failed 状态的书籍不会被自动重试，必须用户手动点击重试。
+  ///
+  /// 处理范围：
+  /// - `import_status = 'ready'` 但版本过期。
+  /// - `import_status = 'indexing'` 且版本过期（继续重建）。
+  /// - `parsing` / `writing` / `failed` 由 [ImportTaskService] 处理，本方法跳过。
   /// [onProgress] 每处理完一批回调一次 (bookId, 已处理段落数, 总段落数)。
   /// 返回本次是否处理了一本书（0 或 1）。
   Future<int> checkAndRebuildOutdatedIndexes({
@@ -45,8 +131,8 @@ class LibraryService {
       'books',
       columns: ['id'],
       where:
-          '(normalizer_version IS NULL OR normalizer_version != ?) AND import_status != ?',
-      whereArgs: [currentVersion, 'failed'],
+          "(normalizer_version IS NULL OR normalizer_version != ?) AND import_status IN ('ready', 'indexing')",
+      whereArgs: [currentVersion],
       orderBy: 'imported_at ASC',
       limit: 1,
     );
@@ -64,33 +150,67 @@ class LibraryService {
     return 1;
   }
 
-  /// 重试某本书的索引（用户点击"重试索引"时调用）。
-  /// 先将其状态改为 indexing，然后根据版本号决定是重新归一化重建还是断点续建。
+  /// 重试某本书的导入/索引（用户点击"重试索引"时调用）。
+  ///
+  /// - normalizer_version 过期时：重新归一化重建索引。
+  /// - 状态为 ready 时：不做任何事。
+  /// - 其它状态（parsing / writing / indexing / failed）：从源文件恢复导入流程。
   Future<int> retryBookIndex(String bookId) async {
     final db = await _db.database;
     final bookRows = await db.query(
       'books',
-      columns: ['normalizer_version'],
       where: 'id = ?',
       whereArgs: [bookId],
     );
     if (bookRows.isEmpty) return 0;
 
-    final version = bookRows.first['normalizer_version'] as String?;
-    await db.update(
+    final book = Book.fromMap(bookRows.first);
+    if (book.normalizerVersion != TextNormalizer.version) {
+      return _index.rebuildBookNormalizedIndex(bookId);
+    }
+    if (book.importStatus == 'ready') return 0;
+
+    final result = await ImportService().resumeImport(bookId);
+    return result.indexedParagraphCount;
+  }
+
+  /// 重新解析一本书（替换式重建）。
+  ///
+  /// 先清理旧数据，再重新解析源文件，保持同一个 bookId。
+  /// 失败后该书状态为 failed，需用户重新导入。
+  Future<ImportBookResult> reparseBook(String bookId) async {
+    final db = await _db.database;
+    final rows = await db.query(
       'books',
-      {
-        'import_status': 'indexing',
-        'import_error': null,
-      },
       where: 'id = ?',
       whereArgs: [bookId],
     );
-
-    if (version != TextNormalizer.version) {
-      return _index.rebuildBookNormalizedIndex(bookId);
+    if (rows.isEmpty) {
+      return ImportBookResult(
+        status: ImportStatus.failed,
+        errorMessage: '书籍不存在',
+      );
     }
-    return _index.resumeBookIndex(bookId);
+    final book = Book.fromMap(rows.first);
+    if (book.importStatus != 'ready') {
+      return ImportBookResult(
+        bookId: bookId,
+        status: ImportStatus.failed,
+        errorMessage: '书籍当前状态不可重新解析: ${book.importStatus}',
+      );
+    }
+    if (book.sourcePath == null || !File(book.sourcePath!).existsSync()) {
+      return ImportBookResult(
+        bookId: bookId,
+        status: ImportStatus.failed,
+        errorMessage: '源文件丢失',
+      );
+    }
+
+    return ImportService().reparseBook(
+      bookId: bookId,
+      filePath: book.sourcePath!,
+    );
   }
 
   /// 获取单本书籍

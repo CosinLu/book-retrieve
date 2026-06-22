@@ -144,5 +144,31 @@ void main() {
       final history = await service.getRecentHistory();
       expect(history, isEmpty);
     });
+
+    test('历史记录主键使用 UUID，不是 String.hashCode', () async {
+      await service.saveQuery('秋霜杀草');
+      final history = await service.getRecentHistory();
+      expect(history.length, 1);
+
+      final id = history.first.id;
+      // UUID v4 长度为 36，且包含 4 个连字符
+      expect(id.length, 36);
+      expect(id.split('-').length, 5);
+      // 不应是 hashCode 的 16 位十六进制字符串
+      expect(id, isNot(equals('秋霜杀草'.hashCode.toRadixString(16).padLeft(16, '0'))));
+    });
+
+    test('重复搜索同一 query 保持同一 id', () async {
+      await service.saveQuery('孙悟空');
+      final first = await service.getRecentHistory();
+      final firstId = first.first.id;
+
+      await Future.delayed(const Duration(milliseconds: 50));
+      await service.saveQuery('孙悟空');
+
+      final second = await service.getRecentHistory();
+      expect(second.length, 1);
+      expect(second.first.id, firstId);
+    });
   });
 }

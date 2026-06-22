@@ -4,6 +4,7 @@ import '../../core/app_maintenance_service.dart';
 import '../../core/models/book.dart';
 import '../../core/models/search_hit.dart';
 import '../chapter/chapter_page.dart';
+import '../import/import_task_service.dart';
 import '../library/library_service.dart';
 import 'search_service.dart';
 import 'search_history_service.dart';
@@ -40,6 +41,8 @@ class _SearchPageState extends State<SearchPage> {
     _loadHistory();
     _loadBooks();
     _runMaintenance();
+    // 全局导入任务状态变化时刷新书籍列表与维护提示
+    ImportTaskService().tasksNotifier.addListener(_onTasksChanged);
   }
 
   Future<void> _runMaintenance() async {
@@ -47,17 +50,22 @@ class _SearchPageState extends State<SearchPage> {
     if (!mounted) return;
     setState(() => _maintenanceRunning = true);
     try {
-      await AppMaintenanceService().run();
+      // 循环小批推进，直到当前没有维护任务或达到最大轮次，
+      // 每完成一批就自动重新执行当前关键词搜索。
+      const maxIterations = 100;
+      for (var i = 0; i < maxIterations && mounted; i++) {
+        final work = await AppMaintenanceService().run();
+        final query = _controller.text.trim();
+        if (query.isNotEmpty && _hasSearched && mounted) {
+          await _search();
+        }
+        if (work <= 0) break;
+      }
     } catch (e) {
       debugPrint('SearchPage maintenance error: $e');
     }
     if (!mounted) return;
     setState(() => _maintenanceRunning = false);
-    // 维护完成后，如果搜索框已有关键词，自动重新搜索
-    final query = _controller.text.trim();
-    if (query.isNotEmpty && _hasSearched) {
-      _search();
-    }
   }
 
   Future<bool> _checkUnderMaintenanceBooks() async {
@@ -73,11 +81,33 @@ class _SearchPageState extends State<SearchPage> {
 
   @override
   void dispose() {
+    ImportTaskService().tasksNotifier.removeListener(_onTasksChanged);
     _controller.removeListener(_onTextChanged);
     _focusNode.removeListener(_onFocusChanged);
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  /// 导入任务状态变化时：刷新书籍下拉列表；若当前搜索无结果，尝试重新搜索。
+  Future<void> _onTasksChanged() async {
+    if (!mounted) return;
+    await _loadBooks();
+
+    if (!mounted) return;
+    final query = _controller.text.trim();
+    if (_hasSearched && query.isNotEmpty && _results.isEmpty) {
+      await _search();
+      return;
+    }
+
+    // 即使不重新搜索，也更新维护提示状态
+    if (_hasSearched && _results.isEmpty) {
+      final underMaintenance = await _checkUnderMaintenanceBooks();
+      if (mounted) {
+        setState(() => _hasUnderMaintenanceBooks = underMaintenance);
+      }
+    }
   }
 
   void _onTextChanged() {
@@ -204,7 +234,7 @@ class _SearchPageState extends State<SearchPage> {
         children: [
           if (_maintenanceRunning)
             const MaterialBanner(
-              content: Text('正在更新索引，请稍后重试'),
+              content: Text('正在处理书籍，请稍后…'),
               leading: SizedBox(
                 width: 20,
                 height: 20,
@@ -314,7 +344,7 @@ class _SearchPageState extends State<SearchPage> {
 
     return Center(
       child: Text(
-        underMaintenance ? '部分书籍索引更新中' : '无结果',
+        underMaintenance ? '部分书籍仍在处理中' : '无结果',
         style: const TextStyle(color: Colors.grey),
       ),
     );
@@ -387,7 +417,7 @@ class _SearchPageState extends State<SearchPage> {
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(
-                underMaintenance ? '部分书籍索引更新中' : '无结果',
+                underMaintenance ? '部分书籍仍在处理中' : '无结果',
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: underMaintenance ? Colors.orange : Colors.grey,
                 ),
@@ -449,6 +479,8 @@ class _SearchPageState extends State<SearchPage> {
                 builder: (_) => ChapterPage(
                   chapterId: hit.chapterId,
                   focusParagraphId: hit.paragraphId,
+                  keywordRanges: hit.paragraphHighlightRanges,
+                  query: _controller.text.trim(),
                 ),
               ),
             ),

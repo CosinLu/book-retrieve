@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import '../../core/models/book.dart';
 import '../../core/db/app_database.dart';
 import '../chapter/chapter_page.dart';
+import '../library/library_service.dart';
+import '../import/import_service.dart';
 
 class BookDetailPage extends StatefulWidget {
   final Book book;
@@ -13,7 +15,9 @@ class BookDetailPage extends StatefulWidget {
 
 class _BookDetailPageState extends State<BookDetailPage> {
   final AppDatabase _db = AppDatabase();
+  final LibraryService _library = LibraryService();
   List<ChapterInfo> _chapters = [];
+  bool _isReparsing = false;
 
   @override
   void initState() {
@@ -46,10 +50,58 @@ class _BookDetailPageState extends State<BookDetailPage> {
     setState(() => _chapters = chapters);
   }
 
+  Future<void> _reparse() async {
+    if (_isReparsing) return;
+    if (widget.book.importStatus != 'ready') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('《${widget.book.title}》当前不可重新解析')),
+      );
+      return;
+    }
+    setState(() => _isReparsing = true);
+    try {
+      final result = await _library.reparseBook(widget.book.id);
+      if (result.status == ImportStatus.failed && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('重新解析失败: ${result.errorMessage}')),
+        );
+      } else if (result.status == ImportStatus.success && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('《${widget.book.title}》已加入重新解析队列')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('重新解析失败: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isReparsing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(widget.book.title)),
+      appBar: AppBar(
+        title: Text(widget.book.title),
+        actions: [
+          if (widget.book.importStatus == 'ready')
+            TextButton.icon(
+              onPressed: _isReparsing ? null : _reparse,
+              icon: _isReparsing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Icon(Icons.refresh),
+              label: Text(_isReparsing ? '重新解析中' : '重新解析'),
+              style: TextButton.styleFrom(foregroundColor: Colors.white),
+            ),
+        ],
+      ),
       body: ListView.builder(
         itemCount: _chapters.length,
         itemBuilder: (context, index) {

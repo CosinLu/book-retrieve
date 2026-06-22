@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../db/app_database.dart';
+import '../exceptions/import_canceled_exception.dart';
 import '../models/paragraph.dart';
 import 'text_normalizer.dart';
 import 'ngram_tokenizer.dart';
@@ -10,15 +12,18 @@ import 'ngram_tokenizer.dart';
 /// 并支持按书删除索引和后续重建索引。
 class IndexBuilder {
   final AppDatabase _db = AppDatabase();
-  static const int defaultBatchSize = 200;
+  static const int defaultBatchSize = 50;
 
-  /// 将段落列表批量写入 FTS 索引表
+  /// 将段落列表批量写入 FTS 索引表。
+  /// 按 [defaultBatchSize] 分批，每批内再按 20 段一子批让出事件循环，避免阻塞 UI。
   Future<void> indexParagraphs(List<Paragraph> paragraphs) async {
     final db = await _db.database;
     for (var start = 0; start < paragraphs.length; start += defaultBatchSize) {
       final requestedEnd = start + defaultBatchSize;
       final end = requestedEnd > paragraphs.length ? paragraphs.length : requestedEnd;
       await _indexParagraphBatch(db, paragraphs.sublist(start, end));
+      // 每批让出事件循环，避免长时间阻塞 UI
+      await Future.delayed(Duration.zero);
     }
   }
 
@@ -136,6 +141,8 @@ class IndexBuilder {
         final ipCount = await _indexProgressCount(bookId);
         onProgress(ipCount, total);
       }
+      // 每批让出事件循环，避免长时间阻塞 UI
+      await Future.delayed(Duration.zero);
     }
 
     // 最终状态：若已完成则更新版本号并置为 ready
@@ -164,17 +171,22 @@ class IndexBuilder {
   /// 恢复一本书的索引（断点续建）。
   /// 只处理尚未在 index_progress 中的段落。
   /// [onProgress] 每完成一批时回调 (已索引数, 总段落数)。
+  /// [shouldCancel] 在每一批开始前检查，返回 true 时立即抛出 [ImportCanceledException]。
   Future<int> resumeBookIndex(
     String bookId, {
     int batchSize = defaultBatchSize,
     int? maxBatches,
     void Function(int indexed, int total)? onProgress,
+    bool Function()? shouldCancel,
   }) async {
     final db = await _db.database;
     var indexed = 0;
     var batches = 0;
 
     while (true) {
+      if (shouldCancel?.call() ?? false) {
+        throw const ImportCanceledException();
+      }
       if (maxBatches != null && batches >= maxBatches) break;
       final rows = await db.rawQuery('''
         SELECT p.*
@@ -188,7 +200,7 @@ class IndexBuilder {
       if (rows.isEmpty) break;
 
       final paragraphs = rows.map((row) => Paragraph.fromMap(row)).toList();
-      await _indexParagraphBatch(db, paragraphs);
+      await _indexParagraphBatch(db, paragraphs, shouldCancel: shouldCancel);
       batches++;
       indexed += paragraphs.length;
 
@@ -200,6 +212,8 @@ class IndexBuilder {
         final ipCount = await _indexProgressCount(bookId);
         onProgress(ipCount, total);
       }
+      // 每批让出事件循环，避免长时间阻塞 UI
+      await Future.delayed(Duration.zero);
     }
 
     // 最终刷新状态
@@ -247,78 +261,114 @@ class IndexBuilder {
 
   Future<void> _normalizeAndIndexParagraphBatch(Database db, List<Paragraph> paragraphs) async {
     if (paragraphs.isEmpty) return;
-    await db.transaction((txn) async {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      for (final p in paragraphs) {
-        final normalized = TextNormalizer.normalize(p.text);
-        final ngram = NgramTokenizer.tokenize(normalized);
+    const int slice = 20;
+    for (var start = 0; start < paragraphs.length; start += slice) {
+      final end = (start + slice).clamp(0, paragraphs.length);
+      final sub = paragraphs.sublist(start, end);
+      await db.transaction((txn) async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        for (final p in sub) {
+          final sw = Stopwatch()..start();
+          final normalized = TextNormalizer.normalize(p.text);
+          final ngram = NgramTokenizer.tokenize(normalized);
+          final ms = sw.elapsedMilliseconds;
+          if (ms > 100) {
+            debugPrint('WARNING: IndexBuilder normalize+ngram took ${ms}ms '
+                'for ${p.text.length} chars (paragraphId=${p.id})');
+          }
 
-        // 同时更新 paragraphs.normalized_text，保证版本一致
-        await txn.update(
-          'paragraphs',
-          {'normalized_text': normalized},
-          where: 'id = ?',
-          whereArgs: [p.id],
-        );
+          // 同时更新 paragraphs.normalized_text，保证版本一致
+          await txn.update(
+            'paragraphs',
+            {'normalized_text': normalized},
+            where: 'id = ?',
+            whereArgs: [p.id],
+          );
 
-        // 先删后插，避免断点续建时重复数据
-        await txn.delete(
-          'paragraph_fts',
-          where: 'paragraph_id = ?',
-          whereArgs: [p.id],
-        );
-        await txn.insert('paragraph_fts', {
-          'paragraph_id': p.id,
-          'book_id': p.bookId,
-          'chapter_id': p.chapterId,
-          'normalized_text': normalized,
-          'ngram_text': ngram,
-        });
-        await txn.insert(
-          'index_progress',
-          {
+          // 先删后插，避免断点续建时重复数据
+          await txn.delete(
+            'paragraph_fts',
+            where: 'paragraph_id = ?',
+            whereArgs: [p.id],
+          );
+          await txn.insert('paragraph_fts', {
             'paragraph_id': p.id,
             'book_id': p.bookId,
-            'indexed_at': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      }
-    });
+            'chapter_id': p.chapterId,
+            'normalized_text': normalized,
+            'ngram_text': ngram,
+          });
+          await txn.insert(
+            'index_progress',
+            {
+              'paragraph_id': p.id,
+              'book_id': p.bookId,
+              'indexed_at': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      });
+      // 每子批让出事件循环，避免长时间阻塞 UI
+      await Future.delayed(Duration.zero);
+    }
   }
 
-  Future<void> _indexParagraphBatch(Database db, List<Paragraph> paragraphs) async {
+  Future<void> _indexParagraphBatch(
+    Database db,
+    List<Paragraph> paragraphs, {
+    bool Function()? shouldCancel,
+  }) async {
     if (paragraphs.isEmpty) return;
-    await db.transaction((txn) async {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      for (final p in paragraphs) {
-        final normalized = TextNormalizer.normalize(p.text);
-        final ngram = NgramTokenizer.tokenize(normalized);
+    const int slice = 20;
+    for (var start = 0; start < paragraphs.length; start += slice) {
+      if (shouldCancel?.call() ?? false) {
+        throw const ImportCanceledException();
+      }
+      final end = (start + slice).clamp(0, paragraphs.length);
+      final sub = paragraphs.sublist(start, end);
+      await db.transaction((txn) async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        for (final p in sub) {
+          // 导入时 paragraphs.normalized_text 已写入，直接复用，避免主 isolate 再次归一化。
+          final normalized = p.normalizedText.isNotEmpty
+              ? p.normalizedText
+              : TextNormalizer.normalize(p.text);
+          final sw = Stopwatch()..start();
+          final ngram = NgramTokenizer.tokenize(normalized);
+          final ms = sw.elapsedMilliseconds;
+          if (ms > 100) {
+            debugPrint('WARNING: IndexBuilder ngram took ${ms}ms '
+                'for ${normalized.length} chars (paragraphId=${p.id})');
+          }
 
-        // 先删后插，避免断点续建时重复数据
-        await txn.delete(
-          'paragraph_fts',
-          where: 'paragraph_id = ?',
-          whereArgs: [p.id],
-        );
-        await txn.insert('paragraph_fts', {
-          'paragraph_id': p.id,
-          'book_id': p.bookId,
-          'chapter_id': p.chapterId,
-          'normalized_text': normalized,
-          'ngram_text': ngram,
-        });
-        await txn.insert(
-          'index_progress',
-          {
+          // 先删后插，避免断点续建时重复数据
+          await txn.delete(
+            'paragraph_fts',
+            where: 'paragraph_id = ?',
+            whereArgs: [p.id],
+          );
+          await txn.insert('paragraph_fts', {
             'paragraph_id': p.id,
             'book_id': p.bookId,
-            'indexed_at': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      }
-    });
+            'chapter_id': p.chapterId,
+            'normalized_text': normalized,
+            'ngram_text': ngram,
+          });
+          await txn.insert(
+            'index_progress',
+            {
+              'paragraph_id': p.id,
+              'book_id': p.bookId,
+              'indexed_at': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      });
+      // 每子批让出事件循环，避免长时间阻塞 UI
+      await Future.delayed(Duration.zero);
+    }
   }
 
   Future<void> _refreshBookIndexState(

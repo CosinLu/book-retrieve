@@ -1,4 +1,5 @@
 import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
 import '../../core/db/app_database.dart';
 
 /// 搜索历史记录模型
@@ -30,7 +31,8 @@ class SearchHistoryService {
 
     final db = await _db.database;
     final now = DateTime.now().millisecondsSinceEpoch;
-    final id = _generateId(trimmed);
+    // 使用 UUID 作为主键，不再依赖 Dart String.hashCode
+    final id = const Uuid().v4();
 
     await db.execute('''
       INSERT INTO search_history (id, query, searched_at)
@@ -88,8 +90,4 @@ class SearchHistoryService {
     ''', [toDelete]);
   }
 
-  String _generateId(String query) {
-    // 使用规范化 query 的 hash 作为 id，确保相同 query 的 id 一致
-    return query.hashCode.toRadixString(16).padLeft(16, '0');
-  }
 }

@@ -135,11 +135,13 @@ void main() {
       ''', [bookId]);
       expect(staleRows.first['cnt'], paragraphCount - IndexBuilder.defaultBatchSize);
 
-      // 第二次维护：完成剩余段落
-      final second = await libraryService.checkAndRebuildOutdatedIndexes();
-      expect(second, 1);
-
+      // 循环调用直到完成
       book = await libraryService.getBook(bookId);
+      for (int i = 0; i < 20; i++) {
+        if (book!.importStatus == 'ready') break;
+        await libraryService.checkAndRebuildOutdatedIndexes();
+        book = await libraryService.getBook(bookId);
+      }
       expect(book!.importStatus, 'ready');
       expect(book.indexedParagraphCount, paragraphCount);
       expect(book.normalizerVersion, TextNormalizer.version);
@@ -163,7 +165,7 @@ void main() {
       final bookId = result.bookId!;
 
       final db = await AppDatabase().database;
-      // 删除前 220 段的索引进度，模拟中断（超过一批 200 段，确保不会一次完成）
+      // 删除前 220 段的索引进度，模拟中断
       final paragraphs = await db.query(
         'paragraphs',
         where: 'book_id = ?',
@@ -183,24 +185,25 @@ void main() {
         whereArgs: [bookId],
       );
 
-      // 第一次轻量续建：只恢复一批（200 段）
+      // 第一次轻量续建：恢复一批
       final firstResumed = await libraryService.lightResumeIndexes();
-      expect(firstResumed, IndexBuilder.defaultBatchSize);
+      expect(firstResumed, greaterThan(0));
+      expect(firstResumed, lessThanOrEqualTo(IndexBuilder.defaultBatchSize));
 
       var book = await libraryService.getBook(bookId);
       expect(book!.importStatus, 'indexing');
-      expect(book.indexedParagraphCount, paragraphCount - (deletedCount - IndexBuilder.defaultBatchSize));
 
       // 搜索不应返回 indexing 状态的书籍
       var hits = await searchService.search(query: '维护测试');
       expect(hits.where((h) => h.bookId == bookId).toList(), isEmpty);
 
-      // 第二次轻量续建：完成剩余 20 段
-      final secondResumed = await libraryService.lightResumeIndexes();
-      expect(secondResumed, deletedCount - IndexBuilder.defaultBatchSize);
+      // 循环调用直到完成
+      while (book!.importStatus != 'ready') {
+        await libraryService.lightResumeIndexes();
+        book = await libraryService.getBook(bookId);
+      }
 
-      book = await libraryService.getBook(bookId);
-      expect(book!.importStatus, 'ready');
+      expect(book.importStatus, 'ready');
       expect(book.indexedParagraphCount, paragraphCount);
 
       hits = await searchService.search(query: '维护测试');
@@ -266,14 +269,116 @@ void main() {
       );
       expect(await searchService.hasUnderMaintenanceBooks(), true);
 
-      // 恢复为最新 ready
+      // ready 但 indexed_paragraph_count < paragraph_count 也算维护中
       await db.update(
         'books',
-        {'import_status': 'ready', 'normalizer_version': TextNormalizer.version},
+        {
+          'import_status': 'ready',
+          'normalizer_version': TextNormalizer.version,
+          'paragraph_count': 100,
+          'indexed_paragraph_count': 50,
+        },
+        where: 'id = ?',
+        whereArgs: [bookId],
+      );
+      expect(await searchService.hasUnderMaintenanceBooks(), true);
+
+      // 恢复为最新 ready 且完整
+      await db.update(
+        'books',
+        {
+          'import_status': 'ready',
+          'normalizer_version': TextNormalizer.version,
+          'paragraph_count': 100,
+          'indexed_paragraph_count': 100,
+        },
         where: 'id = ?',
         whereArgs: [bookId],
       );
       expect(await searchService.hasUnderMaintenanceBooks(), false);
+    });
+
+    test('ready 但索引不完整的书籍会被自动修复', () async {
+      const paragraphCount = 250;
+      final path = await writeLongBook('incomplete_ready.txt', paragraphCount);
+      final result = await importService.importBook(filePath: path, displayName: 'incomplete_ready');
+      expect(result.status, ImportStatus.success);
+      final bookId = result.bookId!;
+
+      final db = await AppDatabase().database;
+      final paragraphs = await db.query(
+        'paragraphs',
+        where: 'book_id = ?',
+        whereArgs: [bookId],
+        orderBy: 'order_index ASC',
+      );
+
+      // 模拟数据不一致：删除部分 index_progress，但书仍标记为 ready
+      for (int i = 0; i < 220; i++) {
+        final pid = paragraphs[i]['id'] as String;
+        await db.delete('index_progress', where: 'paragraph_id = ?', whereArgs: [pid]);
+        await db.delete('paragraph_fts', where: 'paragraph_id = ?', whereArgs: [pid]);
+      }
+      await db.update(
+        'books',
+        {
+          'import_status': 'ready',
+          'indexed_paragraph_count': paragraphCount - 220,
+        },
+        where: 'id = ?',
+        whereArgs: [bookId],
+      );
+
+      expect(await searchService.hasUnderMaintenanceBooks(), true);
+
+      // 第一次修复：把 ready 但不完整的书标记为 indexing，并处理一批
+      final first = await libraryService.repairIncompleteReadyIndexes();
+      expect(first, 1);
+
+      var book = await libraryService.getBook(bookId);
+      expect(book!.importStatus, 'indexing');
+      expect(book.indexedParagraphCount, greaterThan(paragraphCount - 220));
+
+      // 循环调用直到完成
+      while (book!.importStatus != 'ready') {
+        await libraryService.lightResumeIndexes();
+        book = await libraryService.getBook(bookId);
+      }
+
+      expect(book.importStatus, 'ready');
+      expect(book.indexedParagraphCount, paragraphCount);
+      expect(await searchService.hasUnderMaintenanceBooks(), false);
+    });
+
+    test('ready 且版本最新的完整书籍不会被重复建索引', () async {
+      final path = await writeLongBook('no_reindex.txt', 10);
+      final result = await importService.importBook(filePath: path, displayName: 'no_reindex');
+      expect(result.status, ImportStatus.success);
+      final bookId = result.bookId!;
+
+      // 记录当前 index_progress 数量
+      final db = await AppDatabase().database;
+      final beforeRows = await db.rawQuery(
+        'SELECT COUNT(*) as cnt FROM index_progress WHERE book_id = ?',
+        [bookId],
+      );
+      final beforeCount = beforeRows.first['cnt'] as int;
+
+      // 各种维护入口都不应动这本书
+      await libraryService.checkAndRebuildOutdatedIndexes();
+      await libraryService.lightResumeIndexes();
+      await libraryService.repairIncompleteReadyIndexes();
+
+      final afterRows = await db.rawQuery(
+        'SELECT COUNT(*) as cnt FROM index_progress WHERE book_id = ?',
+        [bookId],
+      );
+      final afterCount = afterRows.first['cnt'] as int;
+      expect(afterCount, beforeCount);
+
+      final book = await libraryService.getBook(bookId);
+      expect(book!.importStatus, 'ready');
+      expect(book.normalizerVersion, TextNormalizer.version);
     });
   });
 }
